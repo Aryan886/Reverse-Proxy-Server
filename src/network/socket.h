@@ -2,6 +2,10 @@
 #include <string>
 
 class Socket {
+private:
+    void setTimeout() const;
+    int descriptor_;
+    
 public:
     explicit Socket(int descriptor);
     ~Socket();
@@ -15,8 +19,4 @@ public:
     void sendAll(const std::string& message) const;
     std::string receive() const;
     int get() const;
-
-private:
-    void setTimeout() const;
-    int descriptor_;
 };
