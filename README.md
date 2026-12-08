@@ -13,6 +13,7 @@ proxy are created as ordinary objects.
 - Uses round robin to alternate between the API servers.
 - Includes a second scheduling class, LeastConnectionPolicy, to demonstrate
   two implementations of the same abstract interface.
+- Retries another server in the pool if the selected one fails.
 - Returns simple errors for a missing route, an unavailable backend or a
   method other than GET.
 
@@ -110,7 +111,7 @@ ctest --test-dir out/oop-tests --output-on-failure
 Stop the running demo before testing: the integration test uses ports 8080 and
 9001-9003, starts its own processes and cleans them up afterward. It checks
 alternation, routing, GET-only behavior, a request arriving in pieces, an
-incomplete request timing out and a stopped backend.
+incomplete request timing out, failover and a fully stopped pool.
 
 On Windows, the class, routing and HTTP helper tests work with MinGW:
 
@@ -129,18 +130,18 @@ This version is a local classroom demo, with the listener bound to 127.0.0.1.
 - GET only; no POST bodies, client-header forwarding, authentication or cookies.
   A fresh HTTP/1.0 GET carries the original path/query and the backend Host.
 - Numeric IPv4 backend addresses only; no DNS lookup or IPv6 support.
-- One request per client connection; no concurrency, keep-alive, caching or retries.
+- One request per client connection; no concurrency, keep-alive or caching.
 - Backends must send ordinary HTTP responses and close their connections, as the
   included Python example does. Replies are buffered and relayed unchanged.
   Only an empty reply is rejected; response parsing and header rewriting are
   outside this version.
-- Every configured server stays in rotation. There is no health flag or automatic
-  health checking; a stopped server causes a 502 when selected.
+- If a server fails, the proxy tries another one in the same pool. There are no
+  health checks, so a stopped server stays in rotation and is tried again on its turn.
 - Requests are limited to 8 KiB while reading headers and responses to 1 MiB.
   Socket operations have a five-second timeout, not a whole-request deadline.
 - Ctrl+C ends the process. There is no custom graceful-shutdown system.
 - Errors are kept simple: 400 for request read/parse failures, 404 for no route,
-  405 for unsupported methods, 502 for backend failures and 503 for an empty pool.
+  405 for unsupported methods, 502 when every attempt in a pool fails and 503 for an empty pool.
 
 See the [learning guide](docs/reverse-proxy-learning-guide.md) for class walkthroughs
 and the [demo guide](docs/demo-guide.md) for a short presentation.

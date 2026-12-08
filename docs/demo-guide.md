@@ -54,16 +54,16 @@ Expected: alternating api-1/api-2, static text, then 404.
 Earlier browser requests may change which API server appears first.
 
 For one failure example, stop api-2 with Ctrl+C in its own terminal. Request
-/api/id twice. One request succeeds and the other returns 502. The proxy stays
-running. Restart api-2 afterward.
+/api/id twice. Both succeed with api-1, and the proxy terminal shows that port
+9002 failed before the request was retried. Restart api-2 afterward.
 
 ~~~bash
 curl -i http://127.0.0.1:8080/api/id
 curl -i http://127.0.0.1:8080/api/id
 ~~~
 
-Explain that the stopped server remains in rotation: automatic detection and
-retry are outside this version.
+Explain that this is failover by retry. The stopped server remains in rotation
+because there are no health checks. A 502 appears only if both API servers stop.
 
 ## 4. Show the classes — two minutes
 
@@ -84,8 +84,8 @@ ReverseProxy contains the router. Socket objects close connections when their
 scopes end during normal execution.
 
 In handleClient(), point out that the connection count increases before forwarding
-and decreases after the try/catch. Both the success and failure paths reach that
-same line. There is no separate health state to track.
+and decreases afterward. A failed server stays counted until the retry loop ends,
+so least connections does not pick it again. There is no health state to track.
 
 ## 5. Show one test — one minute
 
@@ -127,7 +127,7 @@ Expected: 405 Method Not Allowed.
 | --- | --- |
 | No executable on Windows | Build and run the live program inside Linux/WSL. Windows builds the portable tests. |
 | Port already in use | Stop your earlier demo processes. Ports are configured in main.cpp. |
-| 502 on alternating requests | Check that both API backends are running. |
+| 502 on /api requests | Check that at least one API backend is running. |
 | Browser at / shows 404 | Use /api/id or /static/item. There is no root route. |
 | Always api-1 | Check whether you changed the API policy to least connections. |
 | Integration test reports occupied ports | Stop the demo, then rerun CTest. |

@@ -4,6 +4,7 @@
 #include "scheduling_policy.h"
 #include <iostream>
 #include <stdexcept>
+#include <vector>
 
 ReverseProxy::ReverseProxy(int port) : port_(port) {}
 
@@ -66,24 +67,33 @@ void ReverseProxy::handleClient(const Socket& client) {
         client.sendAll(makeErrorResponse(404, "Not Found"));
         return;
     }
-    BackendServer* backend = route->policy->selectBackend(*route->pool);
-    if (backend == nullptr) {
+    if (route->pool->size() == 0) {
         client.sendAll(makeErrorResponse(503, "Service Unavailable"));
         return;
     }
 
-    std::string response;
-    backend->incrementConnections();
-    try {
-        response = forwardRequest(request, *backend);
-        std::cout << request.target << " -> " << backend->getHost()
-                  << ':' << backend->getPort() << std::endl;
-    } catch (const std::exception& error) {
-        std::cerr << "Backend " << backend->getHost() << ':' << backend->getPort()
-                  << " failed: " << error.what() << '\n';
-        response = makeErrorResponse(502, "Bad Gateway");
+    // Try other servers if one fails. 502 is sent only if every attempt fails.
+    std::string response = makeErrorResponse(502, "Bad Gateway");
+    std::vector<BackendServer*> failed;
+    for (std::size_t attempt = 0; attempt < route->pool->size(); ++attempt) {
+        BackendServer* backend = route->policy->selectBackend(*route->pool);
+        backend->incrementConnections();
+        try {
+            response = forwardRequest(request, *backend);
+            backend->decrementConnections();
+            std::cout << request.target << " -> " << backend->getHost()
+                      << ':' << backend->getPort() << std::endl;
+            break;
+        } catch (const std::exception& error) {
+            std::cerr << "Backend " << backend->getHost() << ':' << backend->getPort()
+                      << " failed: " << error.what() << '\n';
+            // Stays counted as busy so least connections picks a different server.
+            failed.push_back(backend);
+        }
     }
-    backend->decrementConnections();
+    for (BackendServer* backend : failed) {
+        backend->decrementConnections();
+    }
     client.sendAll(response);
 }
 

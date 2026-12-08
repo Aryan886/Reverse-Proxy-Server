@@ -47,7 +47,7 @@ does not let the count go below zero. These checks protect the meaning of the
 object's state and are simple enough to explain.
 
 There is no health flag. Each configured server can be selected, even if it has
-stopped. A failed connection produces a 502 response for that request.
+stopped. If a connection fails, the proxy tries another server in the pool.
 
 ## 3. Composition: BackendPool
 
@@ -156,8 +156,8 @@ The included Python backend returns a short body and closes its connection.
 The proxy rejects an empty backend reply, but otherwise trusts its HTTP format.
 
 An unknown route returns 404. A method other than GET returns 405.
-An empty pool returns 503. A stopped backend produces 502 for requests
-selected for that server. There is no automatic retry.
+An empty pool returns 503. If a backend fails, the proxy retries with another
+server and returns 502 only when every attempt fails.
 
 ## 8. What to understand about sockets
 
@@ -184,7 +184,7 @@ its descriptors; this is different from normal scope-based destruction.
 ## 9. Small exercises
 
 - Add another local server to the API pool and show a three-server rotation.
-- Stop one backend and explain why every other API request returns 502.
+- Stop one backend and explain why API requests still succeed.
 - Replace the API policy object with LeastConnectionPolicy and explain the ties.
 - Add a route and trace which pool handles it.
 - Explain why returning nullptr is useful when a pool is empty.
@@ -201,7 +201,7 @@ configuration when finished.
 | Why not inherit everything from one base class? | Pools, routes and sockets do different jobs. Only the scheduling algorithms share an interchangeable operation. |
 | Where is polymorphism? | A call through SchedulingPolicy* invokes the selected derived policy. |
 | What does the pool own? | Copies of BackendServer objects in its vector. |
-| Are stopped servers skipped? | No. Every configured server stays in rotation. |
+| What if a server is stopped? | The proxy retries another one. The stopped server stays in rotation because there are no health checks. |
 | Is least connections useful during this live demo? | It demonstrates the algorithm; sequential requests usually make all counts zero. |
 | Why no threads? | The current learning goal is the object design and a traceable request flow. |
 | What is outside scope? | General HTTP compatibility, POST, caching, concurrency and deployment. |

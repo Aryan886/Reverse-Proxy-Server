@@ -26,7 +26,7 @@ class ProxyIntegrationTest(unittest.TestCase):
         cls.addClassCleanup(cls.directory.cleanup)
         cls.start_backend(9001, "api-1")
         cls.second_backend = cls.start_backend(9002, "api-2")
-        cls.start_backend(9003, "static-1")
+        cls.static_backend = cls.start_backend(9003, "static-1")
         cls.proxy = cls.start_process([str(options.proxy.resolve())], 8080, "proxy")
 
     @staticmethod
@@ -107,13 +107,22 @@ class ProxyIntegrationTest(unittest.TestCase):
     def test_stopped_backend_does_not_stop_proxy(self):
         self.stop_process(self.second_backend)
         try:
-            statuses = [self.request("/api/id")[0] for _ in range(2)]
-            self.assertEqual(sorted(statuses), [200, 502])
+            replies = [self.request("/api/id") for _ in range(4)]
+            self.assertEqual(replies, [(200, "api-1\n")] * 4)
             self.assertIsNone(self.proxy.poll())
         finally:
-            self.second_backend = self.start_backend(9002, "api-2")
+            type(self).second_backend = self.start_backend(9002, "api-2")
         self.assertEqual(self.request("/api/id")[0], 200)
         self.assertEqual(self.request("/api/id")[0], 200)
+
+    def test_502_when_every_backend_in_the_pool_is_stopped(self):
+        self.stop_process(self.static_backend)
+        try:
+            self.assertEqual(self.request("/static/id")[0], 502)
+            self.assertIsNone(self.proxy.poll())
+        finally:
+            type(self).static_backend = self.start_backend(9003, "static-1")
+        self.assertEqual(self.request("/static/id")[0], 200)
 
     def test_incomplete_request_times_out(self):
         with socket.create_connection(("127.0.0.1", 8080), timeout=8) as client:
