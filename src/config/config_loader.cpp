@@ -15,16 +15,13 @@ ProxyConfig loadConfig(const std::string& path) {
     std::string line;
     int lineNumber = 0;
 
-    // Stops the program with a message that points at the wrong line.
     auto fail = [&](const std::string& message) {
         throw std::runtime_error(path + " line " + std::to_string(lineNumber) + ": " + message);
     };
 
-    // Step 2: read the file one line at a time.
     while (std::getline(file, line)) {
         ++lineNumber;
 
-        // Step 3: split the line into words. The first word says what the line sets.
         std::istringstream words(line);
         std::string keyword;
         if (!(words >> keyword) || keyword[0] == '#') {
@@ -70,8 +67,6 @@ ProxyConfig loadConfig(const std::string& path) {
         }
     }
 
-    // Step 4: nothing to close by hand. The ifstream closes the file
-    // automatically when this function ends (RAII).
     if (config.routes.empty()) {
         throw std::runtime_error(path + " does not define any route");
     }
