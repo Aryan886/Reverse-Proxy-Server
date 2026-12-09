@@ -64,6 +64,31 @@ The first command alternates api-1 and api-2. The others show static content,
 404 and 405. You can also open /api/id or /static/item in a browser.
 Press Ctrl+C in each server terminal when finished.
 
+## Configuration file and access log
+
+The proxy reads its port and routes from [proxy.conf](proxy.conf) in the
+current folder, or from a path given as the first argument:
+
+~~~bash
+out/oop-demo/reverse_proxy                 # uses ./proxy.conf
+out/oop-demo/reverse_proxy my-setup.conf   # uses another file
+~~~
+
+To add a backend, edit proxy.conf and restart the proxy; no rebuild is needed.
+A bad line stops the proxy with a message such as
+`proxy.conf line 9: unknown policy 'random'`.
+
+If proxy.conf has an `access_log` line, every request is appended to that file:
+
+~~~text
+2026-12-09 14:03:11 GET /api/id 200 127.0.0.1:9001
+2026-12-09 14:03:12 GET /unknown 404 -
+~~~
+
+Watch it live with `tail -f access.log`. The code is in
+[config_loader.cpp](src/config/config_loader.cpp) (reading) and
+`ReverseProxy::writeAccessLog` in [reverse_proxy.cpp](src/proxy/reverse_proxy.cpp) (writing).
+
 ## Where the OOP concepts appear
 
 | Concept | Example |

@@ -2,6 +2,8 @@
 #include "backend_pool.h"
 #include "http_parser.h"
 #include "scheduling_policy.h"
+#include <ctime>
+#include <iomanip>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -10,6 +12,35 @@ ReverseProxy::ReverseProxy(int port) : port_(port) {}
 
 void ReverseProxy::addRoute(const std::string& prefix, BackendPool& pool, SchedulingPolicy& policy) {
     router_.addRoute(prefix, pool, policy);
+}
+
+void ReverseProxy::openAccessLog(const std::string& path) {
+    // Append mode keeps the lines from earlier runs.
+    accessLog_.open(path, std::ios::app);
+    if (!accessLog_.is_open()) {
+        throw std::runtime_error("Cannot open access log " + path);
+    }
+}
+
+void ReverseProxy::writeAccessLog(const HttpRequest& request, const std::string& response,
+                                  const std::string& backend) {
+    if (!accessLog_.is_open()) {
+        return;
+    }
+    // A response starts with "HTTP/1.1 200 OK", so the status code is at index 9.
+    std::string status = response.size() >= 12 ? response.substr(9, 3) : "-";
+    std::time_t now = std::time(nullptr);
+    accessLog_ << std::put_time(std::localtime(&now), "%Y-%m-%d %H:%M:%S") << ' '
+               << (request.method.empty() ? "-" : request.method) << ' '
+               << (request.target.empty() ? "-" : request.target) << ' '
+               << status << ' ' << backend << '\n';
+    accessLog_.flush();  // write now so the file is up to date while the proxy runs
+}
+
+void ReverseProxy::reply(const Socket& client, const HttpRequest& request,
+                         const std::string& response, const std::string& backend) {
+    writeAccessLog(request, response, backend);
+    client.sendAll(response);
 }
 
 HttpRequest ReverseProxy::readRequest(const Socket& client) const {
@@ -54,26 +85,27 @@ void ReverseProxy::handleClient(const Socket& client) {
         request = readRequest(client);
     } catch (const std::exception& error) {
         std::cerr << "Request failed: " << error.what() << '\n';
-        client.sendAll(makeErrorResponse(400, "Bad Request"));
+        reply(client, request, makeErrorResponse(400, "Bad Request"), "-");
         return;
     }
     if (request.method != "GET") {
-        client.sendAll(makeErrorResponse(405, "Method Not Allowed"));
+        reply(client, request, makeErrorResponse(405, "Method Not Allowed"), "-");
         return;
     }
 
     const Route* route = router_.findRoute(request.target);
     if (route == nullptr) {
-        client.sendAll(makeErrorResponse(404, "Not Found"));
+        reply(client, request, makeErrorResponse(404, "Not Found"), "-");
         return;
     }
     if (route->pool->size() == 0) {
-        client.sendAll(makeErrorResponse(503, "Service Unavailable"));
+        reply(client, request, makeErrorResponse(503, "Service Unavailable"), "-");
         return;
     }
 
     // Try other servers if one fails. 502 is sent only if every attempt fails.
     std::string response = makeErrorResponse(502, "Bad Gateway");
+    std::string usedBackend = "-";
     std::vector<BackendServer*> failed;
     for (std::size_t attempt = 0; attempt < route->pool->size(); ++attempt) {
         BackendServer* backend = route->policy->selectBackend(*route->pool);
@@ -81,6 +113,7 @@ void ReverseProxy::handleClient(const Socket& client) {
         try {
             response = forwardRequest(request, *backend);
             backend->decrementConnections();
+            usedBackend = backend->getHost() + ':' + std::to_string(backend->getPort());
             std::cout << request.target << " -> " << backend->getHost()
                       << ':' << backend->getPort() << std::endl;
             break;
@@ -94,7 +127,7 @@ void ReverseProxy::handleClient(const Socket& client) {
     for (BackendServer* backend : failed) {
         backend->decrementConnections();
     }
-    client.sendAll(response);
+    reply(client, request, response, usedBackend);
 }
 
 void ReverseProxy::run() {

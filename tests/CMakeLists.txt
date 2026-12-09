@@ -20,6 +20,10 @@ add_executable(test_routing routing/path_router_test.cpp)
 target_link_libraries(test_routing PRIVATE routing scheduling GTest::gtest_main)
 gtest_discover_tests(test_routing)
 
+add_executable(test_config config/config_loader_test.cpp)
+target_link_libraries(test_config PRIVATE config GTest::gtest_main)
+gtest_discover_tests(test_config)
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(test_socket network/socket_test.cpp)
     target_link_libraries(test_socket PRIVATE network GTest::gtest_main)
