@@ -15,7 +15,7 @@ void ReverseProxy::addRoute(const std::string& prefix, BackendPool& pool, Schedu
 }
 
 void ReverseProxy::openAccessLog(const std::string& path) {
-    // Append mode keeps the lines from earlier runs.
+    // std::ios::app = append: new lines go at the end, old lines are kept.
     accessLog_.open(path, std::ios::app);
     if (!accessLog_.is_open()) {
         throw std::runtime_error("Cannot open access log " + path);
@@ -25,16 +25,16 @@ void ReverseProxy::openAccessLog(const std::string& path) {
 void ReverseProxy::writeAccessLog(const HttpRequest& request, const std::string& response,
                                   const std::string& backend) {
     if (!accessLog_.is_open()) {
-        return;
+        return;  // proxy.conf has no access_log line
     }
-    // A response starts with "HTTP/1.1 200 OK", so the status code is at index 9.
-    std::string status = response.size() >= 12 ? response.substr(9, 3) : "-";
+    // A response starts like "HTTP/1.1 200 OK", so the status code is characters 9-11.
+    std::string status = response.size() >= 12 ? response.substr(9, 3) : "???";
     std::time_t now = std::time(nullptr);
+
+    // Example line: 2026-12-09 14:03:11 GET /api/id 200 127.0.0.1:9001
     accessLog_ << std::put_time(std::localtime(&now), "%Y-%m-%d %H:%M:%S") << ' '
-               << (request.method.empty() ? "-" : request.method) << ' '
-               << (request.target.empty() ? "-" : request.target) << ' '
-               << status << ' ' << backend << '\n';
-    accessLog_.flush();  // write now so the file is up to date while the proxy runs
+               << request.method << ' ' << request.target << ' '
+               << status << ' ' << backend << std::endl;  // endl also saves the line to disk now
 }
 
 void ReverseProxy::reply(const Socket& client, const HttpRequest& request,

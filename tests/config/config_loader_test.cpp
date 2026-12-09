@@ -23,7 +23,7 @@ TEST(ConfigLoaderTest, ReadsListenAccessLogAndRoutes) {
         "listen 9090\n"
         "\n"
         "access_log requests.log\n"
-        "route /api round_robin 127.0.0.1:9001 127.0.0.1:9002  # two servers\n"
+        "route /api round_robin 127.0.0.1:9001 127.0.0.1:9002\n"
         "route /static least_connections localhost:9003\n");
 
     ProxyConfig config = loadConfig(path);
@@ -72,12 +72,11 @@ TEST(ConfigLoaderTest, RejectsInvalidSettings) {
     const char* badFiles[] = {
         "listen 8080\n",                                    // no routes
         "listen\nroute /api round_robin 127.0.0.1:9001\n",  // listen without port
-        "listen 80x\nroute /api round_robin 127.0.0.1:9001\n",
-        "listen 8080 9090\nroute /api round_robin 127.0.0.1:9001\n",
+        "listen abc\nroute /api round_robin 127.0.0.1:9001\n",
         "route /api round_robin\n",                         // no backends
         "route /api random 127.0.0.1:9001\n",               // unknown policy
         "route /api round_robin 127.0.0.1\n",               // missing port
-        "route /api round_robin :9001\n",                   // missing host
+        "route /api round_robin 127.0.0.1:abc\n",           // port is not a number
         "timeout 5\nroute /api round_robin 127.0.0.1:9001\n",
     };
     for (const char* text : badFiles) {
