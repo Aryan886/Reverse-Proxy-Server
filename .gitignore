@@ -26,6 +26,9 @@ _deps/
 __pycache__/
 *.pyc
 
+# Proxy access log written at runtime
+*.log
+
 # Editor/OS junk
 .vscode/
 .idea/

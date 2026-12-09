@@ -1,0 +1,808 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{url}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit}
+
+\definecolor{codegray}{RGB}{110,110,110}
+\definecolor{codeblue}{RGB}{23,87,172}
+\lstset{
+  language=C++,
+  basicstyle=\ttfamily\scriptsize,
+  keywordstyle=\color{codeblue}\bfseries,
+  commentstyle=\color{codegray}\itshape,
+  columns=fullflexible,
+  keepspaces=true,
+  frame=lines,
+  numbers=left,
+  numberstyle=\tiny\color{codegray},
+  xleftmargin=1.5em,
+  framexleftmargin=1.5em,
+  breaklines=true,
+  captionpos=b
+}
+
+\tikzset{
+  box/.style={draw, rounded corners=2pt, align=center, font=\footnotesize,
+              minimum height=7mm, inner sep=3pt, fill=white},
+  cls/.style={draw, align=left, font=\scriptsize, inner sep=3pt, fill=white,
+              text width=#1},
+  cls/.default=3.2cm,
+  flow/.style={-{Stealth[length=2mm]}, thick},
+  inherit/.style={-{Triangle[open,length=2.5mm,width=2.5mm]}},
+  owns/.style={{Diamond[length=3mm,width=2mm]}-},
+  borrows/.style={{Diamond[open,length=3mm,width=2mm]}-},
+  uses/.style={-{Stealth[length=2mm]}, dashed}
+}
+
+
+\newcommand{\csep}{\par\vspace{1pt}\hrule\vspace{2pt}}
+
+\makeatletter
+\newcommand{\linebreakand}{%
+  \end{@IEEEauthorhalign}
+  \hfill\mbox{}\par
+  \mbox{}\hfill\begin{@IEEEauthorhalign}
+}
+\makeatother
+
+\begin{document}
+
+\title{Design and Evaluation of a Small Object-Oriented Reverse Proxy and Load Balancer in C++}
+
+\author{
+\IEEEauthorblockN{Aryan Khade}
+\IEEEauthorblockA{\textit{Dept. of Computer Engineering} \\
+\textit{Vishwakarma Institute of Technology}\\
+Pune, India \\
+aryan.khade@vit.edu}
+\and
+\IEEEauthorblockN{Teammate 2}
+\IEEEauthorblockA{\textit{Dept. of Computer Engineering} \\
+\textit{Vishwakarma Institute of Technology}\\
+Pune, India \\
+email2@vit.edu}
+\linebreakand
+\IEEEauthorblockN{Teammate 3}
+\IEEEauthorblockA{\textit{Dept. of Computer Engineering} \\
+\textit{Vishwakarma Institute of Technology}\\
+Pune, India \\
+email3@vit.edu}
+\and
+\IEEEauthorblockN{Prof. Guide Name}
+\IEEEauthorblockA{\textit{Dept. of Computer Engineering} \\
+\textit{Vishwakarma Institute of Technology}\\
+Pune, India \\
+guide@vit.edu}
+}
+\maketitle
+
+\begin{abstract}
+Reverse proxies such as NGINX and HAProxy sit in front of most large web
+services, yet their source code is far too large for a student to read in a
+semester. We built a reverse proxy in about 500 lines of C++17 so that every
+part of the request path can be read and explained in one sitting. The proxy
+listens on a single port, matches the request path against a list of route
+prefixes, picks a backend server from the matching pool with a pluggable
+scheduling policy, and relays the reply. Two policies are included, round robin
+and least connections, and both implement one abstract class. If a backend
+fails, the proxy tries the other servers in the same pool before giving up
+with HTTP 502. We tested the system with 24 GoogleTest unit tests and 7 live
+integration tests, all of which pass. On a laptop running Ubuntu under WSL2,
+the proxy added a median of 0.58\,ms to each request, split 1000 requests
+exactly 500/500 between two API servers, and answered all 1000 requests
+correctly with one server stopped. The measurements also exposed a weakness
+we had not expected: because a retry advances the round-robin cursor, a dead
+server is tried first on almost every request. We describe the design, the
+results, and the limits of this deliberately small system.
+\end{abstract}
+
+\begin{IEEEkeywords}
+reverse proxy, load balancing, round robin, least connections,
+object-oriented design, C++, socket programming, HTTP
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+When a user opens a large website, the request rarely goes straight to the
+machine that builds the page. It usually reaches a reverse proxy first. The
+proxy decides which of several backend machines should answer, forwards the
+request, and passes the answer back. Clients see one address, while the
+operators are free to add, remove or restart servers behind it.
+
+Production proxies are mature and fast, but they are hard to learn from. NGINX
+alone is several hundred thousand lines of C, built around an event loop,
+worker processes and a module system~\cite{reese2008nginx}. A student who wants
+to know what a proxy \emph{does} gets lost in how it does it quickly.
+
+Our project started from the opposite end. We asked how small a working proxy
+could be while still showing the core ideas: path-based routing, a choice of
+backend inside a group, and recovery when a backend fails. We also wanted the
+code to serve as a worked example for an object-oriented programming course,
+so each idea had to map onto a class that could be tested alone.
+
+The result is a single-threaded proxy for HTTP GET requests on the loopback
+interface. It is not meant for real traffic. Its value is that the whole path
+from \texttt{accept()} to the reply can be traced in a few files. The main
+contributions of this paper are:
+\begin{itemize}
+  \item a class design in which routing, scheduling and networking are
+        separate, and in which a new scheduling algorithm is added by writing
+        one derived class;
+  \item a test suite that checks each class without the network, and a live
+        integration test that starts real processes;
+  \item measurements of latency, throughput, request distribution and
+        failure handling on commodity hardware, including one design flaw that
+        only showed up in the numbers.
+\end{itemize}
+
+Section~II gives background. Section~III explains the design and
+Section~IV the implementation. Section~V reports the tests and
+measurements, Section~VI discusses the limits, and Section~VII concludes.
+
+\section{Background and Related Work}
+
+\subsection{Reverse Proxies}
+
+A forward proxy acts for a client. A reverse proxy acts for a group of
+servers: it accepts connections on their behalf and hides how many there are.
+Typical duties include load balancing, TLS termination, caching and
+compression. Cardellini \textit{et al.} survey the ways a web site can spread
+requests across a cluster of local servers, and place the proxy-style
+``web switch'' among them~\cite{cardellini2002state}. HAProxy~\cite{haproxy} and
+NGINX~\cite{reese2008nginx} are the most common open-source examples. At very
+large scale, systems such as Google's Maglev move the balancing work into
+software running on ordinary machines~\cite{eisenbud2016maglev}.
+
+Several recent studies measure these tools directly. Ma and Chi tested
+NGINX's weighted round robin, IP hash and least-connections methods on a
+small cluster and proposed an improved hash method~\cite{ma2022nginx}. Rawls
+and Amini Salehi ran a similar study of HAProxy's methods under different
+workloads, with both identical and mixed backends~\cite{rawls2022haproxy}.
+Alankar \textit{et al.} compared round robin and least connections with
+HAProxy in front of virtual machine clusters~\cite{alankar2020cloud}, which
+is close to the comparison our project sets up on a much smaller scale.
+
+Other work moves the balancer to new places. Nguyen \textit{et al.} replaced
+the default Kubernetes proxy, which spreads requests equally across replicas,
+with one that considers node resources and network delay in edge
+clusters~\cite{nguyen2022kubernetes}. Laconic offloads layer-7 balancing to
+programmable SmartNICs~\cite{cui2024laconic}, and XLB runs it inside the
+Linux kernel with eBPF to cut the overhead of sidecar proxies in
+microservices~\cite{wang2026xlb}.
+
+\subsection{Scheduling Policies}
+
+The simplest policy is round robin, which sends request $k$ to server
+$k \bmod n$. It needs no information about the servers and spreads load evenly
+when all requests cost about the same. Least connections instead picks the
+server with the fewest requests in progress, which helps when request costs
+vary. Mitzenmacher showed that even sampling two random servers and choosing
+the less loaded one gives a large improvement over a purely random
+choice~\cite{mitzenmacher2001power}. We implement the first two policies; the
+third is listed as future work.
+
+Newer policies build on the same ideas. In the LSQ family, each of many
+dispatchers keeps its own, possibly outdated, view of server queue lengths
+and updates it only now and then, which keeps communication low in large
+clusters~\cite{vargaftik2020lsq}. Google's Prequal probes a few servers per
+decision, in the spirit of two choices, but picks by estimated latency and
+requests in flight instead of CPU load; it has run in production at
+YouTube~\cite{wydrowski2024prequal}. Our least-connections policy uses the
+simplest form of the requests-in-flight signal.
+
+\subsection{HTTP and Sockets}
+
+HTTP/1.1 messages start with a request line such as
+\texttt{GET /api/id HTTP/1.1}, followed by header lines and an empty line
+\cite{rfc9110,rfc9112}. Our proxy only needs the method and the target from
+the first line. Underneath, it uses the BSD socket calls described by
+Stevens~\textit{et al.}~\cite{stevens2003unix}: \texttt{socket},
+\texttt{bind}, \texttt{listen}, \texttt{accept}, \texttt{connect},
+\texttt{send} and \texttt{recv}.
+
+\subsection{Object-Oriented Design}
+
+The scheduling part follows the Strategy pattern~\cite{gamma1994design}: the
+proxy holds a reference to an abstract policy and does not know which concrete
+algorithm it calls. Resource handling follows the C++ idiom of tying an
+operating-system handle to an object's lifetime, so that a destructor releases
+it~\cite{stroustrup2013cpp}.
+
+\section{System Design}
+
+\subsection{Overview}
+
+Fig.~\ref{fig:arch} shows the demo setup. One proxy process listens on port
+8080. Requests whose path starts with \texttt{/api} go to a pool of two
+servers; those under \texttt{/static} go to a pool of one. Each pool has its
+own policy object, so the round-robin position of one pool does not affect the
+other.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=5mm]
+  \node[box, minimum width=2.4cm] (client) {Client\\(browser / curl)};
+  \node[box, below=6mm of client, minimum width=6.6cm, minimum height=8mm]
+       (proxy) {\textbf{ReverseProxy} \quad 127.0.0.1:8080};
+  \node[box, below=4mm of proxy.south west, anchor=north west,
+        minimum width=1.95cm, font=\scriptsize] (parse) {1. read \& parse};
+  \node[box, right=2mm of parse, minimum width=1.95cm, font=\scriptsize]
+       (route) {2. PathRouter};
+  \node[box, right=2mm of route, minimum width=1.95cm, font=\scriptsize]
+       (pick) {3. Scheduling\\Policy};
+  \node[draw, dashed, rounded corners=3pt, inner sep=3pt,
+        fit=(proxy)(parse)(route)(pick)] (proxybox) {};
+
+  \node[box, below=12mm of parse.south west, anchor=north west,
+        minimum width=1.9cm] (a1) {api-1\\:9001};
+  \node[box, right=2mm of a1, minimum width=1.9cm] (a2) {api-2\\:9002};
+  \node[box, right=6mm of a2, minimum width=1.9cm] (s1) {static-1\\:9003};
+  \node[draw, dashed, inner sep=3pt, fit=(a1)(a2),
+        label={[font=\scriptsize]below:\texttt{/api} pool (round robin)}] (apipool) {};
+  \node[draw, dashed, inner sep=3pt, fit=(s1),
+        label={[font=\scriptsize]below:\texttt{/static} pool}] (stpool) {};
+
+  \draw[flow] (client) -- (proxybox.north -| client);
+  \draw[flow] (parse) -- (route);
+  \draw[flow] (route) -- (pick);
+  \draw[flow] (proxybox.south -| a1) -- (a1);
+  \draw[flow] (proxybox.south -| a2) -- (a2);
+  \draw[flow] (proxybox.south -| s1) -- (s1);
+\end{tikzpicture}
+\caption{Demo deployment. The proxy picks a pool by path prefix and a server
+inside the pool by policy. All processes run on the loopback interface.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Classes}
+
+The code is split into six folders under \texttt{src/}, one per concern.
+Fig.~\ref{fig:classes} shows the classes and how they relate.
+
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}
+  % row 1
+  \node[cls=3.8cm] (proxy) at (0,0)
+    {\textbf{ReverseProxy}\csep 
+     -- port\_ : int\\
+     -- router\_ : PathRouter\csep 
+     + addRoute(prefix, pool, policy)\\
+     + run()\\
+     -- handleClient(Socket\&)\\
+     -- forwardRequest(req, server)};
+  \node[cls=3.5cm] (router) at (5.3,0)
+    {\textbf{PathRouter}\csep 
+     -- routes\_ : vector$<$Route$>$\csep 
+     + addRoute(prefix, pool, policy)\\
+     + findRoute(target) : Route*};
+  \node[cls=3.1cm] (route) at (10.3,0)
+    {\textbf{$\ll$struct$\gg$ Route}\csep 
+     + prefix : string\\
+     + pool : BackendPool*\\
+     + policy : SchedulingPolicy*};
+  \node[cls=3.1cm] (parser) at (14.8,0)
+    {\textbf{$\ll$namespace$\gg$ http\_parser}\csep 
+     parseRequest(raw)\\
+     makeBackendRequest(req)\\
+     makeErrorResponse(code, msg)};
+
+  % row 2
+  \node[cls=3.8cm] (socket) at (0,-3.8)
+    {\textbf{Socket}\csep 
+     -- descriptor\_ : int\csep 
+     + listenOn(port) / connectTo(host, port)\\
+     + acceptClient() : Socket\\
+     + sendAll(msg) / receive() : string\\
+     + $\sim$Socket() \textit{// closes fd}\\
+     \textit{copy deleted, move allowed}};
+  \node[cls=4.2cm] (policy) at (5.3,-3.5)
+    {\textbf{$\ll$abstract$\gg$ SchedulingPolicy}\csep 
+     + selectBackend(pool) : BackendServer* = 0};
+  \node[cls=3.1cm] (pool) at (10.3,-3.5)
+    {\textbf{BackendPool}\csep 
+     -- backends\_ : vector$<$BackendServer$>$\csep 
+     + addBackend(server)\\
+     + getBackend(i) : BackendServer\&\\
+     + size() : size\_t};
+  \node[cls=3.1cm] (server) at (14.8,-3.5)
+    {\textbf{BackendServer}\csep 
+     -- host\_ : string, port\_ : uint16\_t\\
+     -- activeConnections\_ : int\csep 
+     + incrementConnections()\\
+     + decrementConnections()};
+
+  % row 3
+  \node[cls=2.9cm] (rr) at (3.8,-6.2)
+    {\textbf{RoundRobinPolicy}\csep 
+     -- nextIndex\_ : size\_t};
+  \node[cls=2.9cm] (lc) at (7.0,-6.2)
+    {\textbf{LeastConnectionPolicy}\csep};
+
+  % Ownership & Aggregation
+  \draw[owns] (proxy.east) -- (router.west);
+  \draw[owns] (router.east) -- (route.west);
+  \draw[owns] (pool.east) -- (server.west);
+  \draw[borrows] (route.south) -- (pool.north);
+  \draw[borrows] (route.south west) -- (policy.north east);
+
+  % Inheritance
+  \draw[inherit] (rr.north) -- (rr.north |- policy.south);
+  \draw[inherit] (lc.north) -- (lc.north |- policy.south);
+
+  % Dependencies
+  \draw[uses] (proxy.south) -- node[left, font=\scriptsize]{creates} (socket.north);
+  \draw[uses] (proxy.north east) to[bend left=11]
+       node[above, font=\scriptsize]{calls} (parser.north west);
+  \draw[uses] (proxy.south east) -- node[above, sloped, font=\scriptsize]{selects via} (policy.north west);
+  \draw[uses] (policy.east) -- node[below, font=\scriptsize]{reads} (pool.west);
+  \draw[uses] (parser.south) -- node[right, font=\scriptsize]{uses} (server.north);
+\end{tikzpicture}}
+\caption{Class diagram. Filled diamonds mark composition (held by value), open
+diamonds mark aggregation (non-owning pointers), open triangles mark
+inheritance, and dashed arrows mark runtime dependencies. Pools and policies
+are owned by \texttt{main()} and borrowed by \texttt{Route}.}
+\label{fig:classes}
+\end{figure*}
+
+\textit{BackendServer} holds a host, a port and a count of requests in
+progress. The constructor rejects an empty host or a port outside 1--65535,
+so an invalid server can never exist. \textit{BackendPool} owns a vector of
+servers by value.
+
+\textit{SchedulingPolicy} has a single pure virtual method,
+\texttt{selectBackend}. \textit{RoundRobinPolicy} keeps an index and advances
+it modulo the pool size. \textit{LeastConnectionPolicy} scans the pool and
+returns the first server with the smallest count, so ties go to the earlier
+server. Because the proxy only sees the base class, switching policy is a
+one-line change in \texttt{main.cpp}.
+
+\textit{PathRouter} stores routes in the order they were added and returns the
+first match. A prefix matches a path that is equal to it or that continues
+with a slash, so \texttt{/api} matches \texttt{/api/id} but not
+\texttt{/apix}. The query string is removed before matching.
+
+\textit{Socket} wraps a file descriptor. Copying is deleted and moving is
+allowed, so exactly one object ever closes a given connection. Each accepted
+or outgoing socket gets a five-second send and receive timeout, which stops a
+silent peer from blocking the proxy forever.
+
+\textit{ReverseProxy} ties the parts together. Table~\ref{tab:oop} lists where
+each object-oriented concept appears.
+
+\begin{table}[t]
+\caption{Object-Oriented Concepts in the Code}
+\label{tab:oop}
+\centering
+\footnotesize
+\begin{tabular}{@{}p{2.1cm}p{5.8cm}@{}}
+\toprule
+\textbf{Concept} & \textbf{Where it appears} \\
+\midrule
+Encapsulation & \textit{BackendServer} hides its address and connection
+count behind methods; the count cannot go below zero. \\
+Composition & \textit{BackendPool} holds servers by value;
+\textit{ReverseProxy} holds a \textit{PathRouter}. \\
+Abstraction & \textit{SchedulingPolicy} states what choosing a server means,
+not how. \\
+Inheritance & \textit{RoundRobinPolicy} and \textit{LeastConnectionPolicy}
+derive from it. \\
+Run-time polymorphism & The proxy calls \texttt{selectBackend} through a
+base-class pointer. \\
+Object lifetime & \textit{Socket} closes its descriptor in the destructor;
+\texttt{main} owns pools and policies. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Request Lifecycle}
+
+For each accepted connection the proxy runs the steps below. The first failing
+step decides the reply, as listed in Table~\ref{tab:status}.
+
+\begin{enumerate}
+  \item Read from the client until the blank line that ends the headers. Stop
+        with 400 if the client disconnects, times out, or sends more than
+        8\,KiB.
+  \item Parse the request line. The method, target and version must be
+        present, the version must be HTTP/1.0 or 1.1, and the target must
+        start with a slash and contain no control characters.
+  \item Reject any method other than GET with 405.
+  \item Find a route. No match gives 404; an empty pool gives 503.
+  \item Ask the policy for a server and forward a fresh
+        \texttt{GET} request with \texttt{Connection: close}. Read until
+        the backend closes the connection, up to 1\,MiB.
+  \item If that server fails, ask the policy again, up to one attempt per
+        server in the pool. If every attempt fails, reply 502.
+\end{enumerate}
+
+\begin{table}[t]
+\caption{Error Responses}
+\label{tab:status}
+\centering
+\footnotesize
+\begin{tabular}{@{}lp{4.5cm}@{}}
+\toprule
+\textbf{Status} & \textbf{Condition} \\
+\midrule
+400 Bad Request & Client sent an incomplete, oversized or malformed request \\
+404 Not Found & No route prefix matches the path \\
+405 Method Not Allowed & Method is not GET (reply carries \texttt{Allow: GET}) \\
+502 Bad Gateway & Every server in the pool failed \\
+503 Service Unavailable & The matching pool has no servers \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Listing~\ref{lst:retry} shows the retry loop. The connection count is raised
+before forwarding. On success it is lowered at once. A failed server keeps its
+raised count until the loop ends, so a least-connections policy sees it as busy
+and chooses a different server on the next attempt.
+
+\begin{lstlisting}[caption={Failover loop in \texttt{handleClient()} (simplified).},label={lst:retry}]
+std::string response = makeErrorResponse(502, "Bad Gateway");
+std::vector<BackendServer*> failed;
+for (size_t i = 0; i < pool->size(); ++i) {
+  BackendServer* backend = policy->selectBackend(*pool);
+  backend->incrementConnections();
+  try {
+    response = forwardRequest(request, *backend);
+    backend->decrementConnections();
+    break;
+  } catch (const std::exception& error) {
+    failed.push_back(backend);  // stays "busy" for now
+  }
+}
+for (BackendServer* b : failed) b->decrementConnections();
+client.sendAll(response);
+\end{lstlisting}
+
+\section{Implementation}
+
+The code is written in C++17 and built with CMake. Each folder under
+\texttt{src/} becomes a small static library, and the libraries link in one
+direction only: \textit{proxy} depends on \textit{network}, \textit{http},
+\textit{routing} and \textit{scheduling}, which in turn depend on
+\textit{backend}. The classes that do not touch sockets also build on Windows
+with MinGW, so most of the tests run there too. The socket code uses POSIX
+calls and is built only on Linux. All targets compile with \texttt{-Wall
+-Wextra} and produce no warnings.
+
+Some choices were made to keep the code short rather than general. The proxy
+sends its own minimal request to the backend instead of copying the client's
+headers. It only accepts numeric IPv4 addresses, so it never waits on a DNS
+lookup. The listener is bound to 127.0.0.1, which keeps the demo off the
+network. The backends are 49 lines of Python built on \texttt{http.server};
+each one answers \texttt{/api/id} with its own name, which makes the
+scheduling decision visible from the client.
+
+Fig.~\ref{fig:modules} compares code size with test count per module. The
+two folders that talk to the operating system, \textit{network} and
+\textit{proxy}, hold more than half of the code. The other four are each under 60
+lines.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/modules.pdf}
+\caption{Non-blank lines of C++ (left) and test cases (right) per module.
+Proxy tests are the seven live integration cases.}
+\label{fig:modules}
+\end{figure}
+
+\section{Testing and Evaluation}
+
+\subsection{Setup}
+
+All measurements were taken on one laptop with an AMD Ryzen~5 7520U (8 logical
+cores), running Ubuntu under WSL2 (kernel 6.18), GCC~15.2 and Python~3.14.
+The proxy and three backends ran on the same machine, as in
+Fig.~\ref{fig:arch}. A Python script sent the requests with
+\texttt{http.client}, opening a new connection for each one. Each latency run
+began with 20 warm-up requests followed by 1000 timed ones. The script and its
+raw output are kept in the repository so the numbers can be reproduced.
+
+Times are measured at the client and so include Python's own overhead. They
+should be read as a comparison between configurations on the same machine, not
+as absolute figures for the proxy.
+
+\subsection{Correctness}
+
+Table~\ref{tab:tests} lists the test suite. The unit tests use
+GoogleTest~\cite{googletest} and need no network, except the socket tests,
+which use a local socket pair. The integration test starts the real proxy and
+three backends as child processes. It checks alternation between the API
+servers, routing and 404, the GET-only rule, a request that arrives in
+several pieces, a client that never finishes its request, one stopped backend,
+and a fully stopped pool. All 25 CTest entries passed (the integration test
+counts as one entry and runs in about 17\,s).
+
+\begin{table}[t]
+\caption{Test Suite}
+\label{tab:tests}
+\centering
+\footnotesize
+\begin{tabular}{@{}lrp{4.3cm}@{}}
+\toprule
+\textbf{Group} & \textbf{Cases} & \textbf{What is checked} \\
+\midrule
+BackendServer & 3 & Validation, connection count floor \\
+BackendPool & 4 & Adding, indexing, out-of-range access \\
+Scheduling & 5 & RR order, LC choice, ties, virtual dispatch \\
+HTTP parser & 4 & Valid and invalid request lines, replies \\
+PathRouter & 4 & Prefix rules, first match, bad prefixes \\
+Socket & 4 & Move semantics, send/receive, errors \\
+Integration & 7 & End-to-end behaviour with real processes \\
+\midrule
+\textbf{Total} & \textbf{31} & \textbf{All passing} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+We also checked the status codes by hand against the running proxy:
+\texttt{GET /api/id} and \texttt{GET /static/item} returned 200,
+\texttt{GET /unknown} returned 404, \texttt{POST /api/id} returned 405, and
+with both API servers stopped \texttt{GET /api/id} returned 502.
+
+\subsection{Request Distribution}
+
+We sent 1000 requests to \texttt{/api/id} and counted which server answered.
+Fig.~\ref{fig:rr} shows an exact 500/500 split. The first twelve replies
+alternated api-1, api-2, api-1, and so on, as expected from round robin with
+one client at a time.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/round_robin.pdf}
+\caption{Share of 1000 \texttt{/api} requests served by each API server under
+round robin.}
+\label{fig:rr}
+\end{figure}
+
+\subsection{Latency}
+
+Table~\ref{tab:latency} and Fig.~\ref{fig:cdf} compare requests sent straight
+to one backend with requests sent through the proxy. The proxy added
+0.58\,ms to the median, from 1.67\,ms to 2.25\,ms. This is roughly the cost of
+one more TCP connection on the loopback interface plus parsing.
+
+The tail behaved differently. The 95th and 99th percentiles were lower through
+the proxy than direct. We think this comes from the single-threaded Python
+backend having a short queue: through the proxy, requests reach it strictly one
+at a time, while direct requests can arrive while it is still closing the
+previous connection. We did not test this explanation further, and the
+difference is small next to the run-to-run noise we saw in WSL.
+
+Requests to an unknown path never leave the proxy, so the 404 row shows the
+proxy's own cost. Its median was 0.93\,ms, about half the time of a backend
+round trip.
+
+\begin{table}[t]
+\caption{Response Time Over 1000 Requests (ms)}
+\label{tab:latency}
+\centering
+\footnotesize
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Configuration} & \textbf{Median} & \textbf{Mean} & \textbf{p95} & \textbf{p99} \\
+\midrule
+Direct to backend & 1.67 & 2.27 & 5.76 & 11.30 \\
+Proxy, \texttt{/api} & 2.25 & 2.49 & 4.02 & 6.59 \\
+Proxy, \texttt{/static} & 2.45 & 3.05 & 6.39 & 14.01 \\
+Proxy, 404 (no backend) & 0.93 & 2.01 & 9.83 & 15.47 \\
+Proxy, api-2 stopped & 2.78 & 5.57 & 14.31 & 17.37 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/latency_cdf.pdf}
+\caption{Cumulative distribution of response time. The dashed line was
+measured after stopping one of the two API servers.}
+\label{fig:cdf}
+\end{figure}
+
+\subsection{Throughput}
+
+To see how the proxy handles more than one client at a time, we ran 1, 2, 4,
+8 and 16 client threads for three seconds each and counted completed requests
+(Fig.~\ref{fig:tput}). Through the proxy, throughput rose from 311 to about
+470--540 requests per second and then stayed flat. That is the expected shape
+for a proxy that handles one connection at a time: once a request is always
+waiting, adding clients only makes the queue longer.
+
+The direct curve peaked at 959 requests per second with two clients and fell
+to about 430 at eight. The Python backend is single-threaded too, and its
+default listen queue holds only five connections, so we believe extra clients
+were being refused and retried. The proxy's own queue holds ten, which may be
+why it did slightly better at eight clients. With only one run per point,
+these numbers are indicative rather than exact.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/throughput.pdf}
+\caption{Completed requests per second as the number of concurrent clients
+grows (3\,s per point).}
+\label{fig:tput}
+\end{figure}
+
+\subsection{Failure Handling}
+
+With api-2 stopped, all 1000 requests to \texttt{/api/id} still returned 200,
+every one answered by api-1. When api-1 was stopped as well, the proxy
+returned 502 and kept running.
+
+The latency, however, did not match what we had expected. We assumed about
+half the requests would try the dead server first. The median rose by only
+0.5\,ms, but Fig.~\ref{fig:cdf} shows that roughly a quarter of the requests
+took 11--15\,ms. To understand why, we repeated the test with the proxy's log
+enabled: 19 of 20 requests had first tried the stopped server.
+
+The cause is in Listing~\ref{lst:retry}. The retry calls
+\texttt{selectBackend} again, and that call moves the round-robin index
+forward. Suppose request $k$ picks api-2, which fails; the retry picks api-1
+and leaves the index pointing at api-2. Request $k{+}1$ therefore picks api-2
+again. In effect the dead server is always first in line. A connection to a
+closed port on the loopback interface is refused quickly, which is why most
+requests only paid half a millisecond, but on a real network the same pattern
+would cost a full connect timeout on every request. Section~VII lists two ways
+to fix it.
+
+\section{Discussion and Limitations}
+
+Keeping the proxy small meant leaving out a lot, on purpose:
+\begin{itemize}
+  \item \textbf{One request at a time.} There are no threads and no
+        \texttt{epoll}, so one slow client delays everyone behind it, up to
+        the five-second timeout.
+  \item \textbf{GET only.} Request bodies, client headers, cookies and
+        keep-alive are not forwarded.
+  \item \textbf{No health checks.} A stopped server stays in the pool and is
+        retried on its turn, which, combined with the cursor issue above, is
+        the main weakness we found.
+  \item \textbf{Fixed configuration.} Routes and servers are written in
+        \texttt{main.cpp}; changing them means rebuilding.
+  \item \textbf{Least connections has little to do.} Because requests are
+        handled one after another, every count is back to zero by the time
+        the next request is scheduled, so the policy almost always picks the
+        first server. Its unit test uses the counts 3, 1 and 2 to show the
+        logic; it would only matter in a concurrent version.
+\end{itemize}
+
+On the other side, the design held up well when we changed it. Over several
+rounds the code shrank from a broader first version to 514 lines, and in each
+round the tests caught regressions before the demo did. One early bug in the
+least-connections loop, an early \texttt{return} inside the scan, was found by
+a test that used unequal connection counts.
+
+\section{Conclusion and Future Work}
+
+We built a reverse proxy and load balancer in about 500 lines of C++ that a
+student can read from end to end. It routes by path, balances with an
+interchangeable policy, and survives a failed backend. On a laptop it added
+about half a millisecond per request and split traffic evenly. The tests and
+measurements together gave us more confidence than either alone: the tests
+proved the failover worked, while the latency data showed that it worked in an
+inefficient way.
+
+The most useful next steps are:
+\begin{enumerate}
+  \item fixing the failover order, either by skipping servers that already
+        failed in the current request, or by marking a server as down for a
+        few seconds after a failure (a passive health check);
+  \item handling clients concurrently with \texttt{epoll} or a small thread
+        pool, which would also make least connections meaningful;
+  \item adding a third policy based on the power of two
+        choices~\cite{mitzenmacher2001power} and comparing all three under
+        uneven request costs;
+  \item reading routes and servers from a configuration file.
+\end{enumerate}
+
+\section*{Acknowledgment}
+
+We thank our guide for continuous guidance throughout the project and helping us overcome the difficulties as faced during the development of the project.
+
+\begin{thebibliography}{00}
+
+\bibitem{reese2008nginx}
+W.~Reese, ``Nginx: The high-performance web server and reverse proxy,''
+\textit{Linux Journal}, no.~173, Sep. 2008.
+
+\bibitem{cardellini2002state}
+V.~Cardellini, E.~Casalicchio, M.~Colajanni, and P.~S. Yu, ``The state of the
+art in locally distributed web-server systems,'' \textit{ACM Computing
+Surveys}, vol.~34, no.~2, pp.~263--311, Jun. 2002.
+
+\bibitem{haproxy}
+W.~Tarreau, ``HAProxy configuration manual.'' [Online]. Available:
+\url{https://docs.haproxy.org/}
+
+\bibitem{eisenbud2016maglev}
+D.~E. Eisenbud \textit{et al.}, ``Maglev: A fast and reliable software network
+load balancer,'' in \textit{Proc. 13th USENIX Symp. Networked Systems Design
+and Implementation (NSDI)}, 2016, pp.~523--535.
+
+\bibitem{ma2022nginx}
+C.~Ma and Y.~Chi, ``Evaluation test and improvement of load balancing
+algorithms of Nginx,'' \textit{IEEE Access}, vol.~10, pp.~14311--14324, 2022,
+doi: 10.1109/ACCESS.2022.3146422.
+
+\bibitem{rawls2022haproxy}
+C.~Rawls and M.~Amini Salehi, ``Load balancer tuning: Comparative analysis of
+HAProxy load balancing methods,'' 2022, \textit{arXiv:2212.14198}.
+
+\bibitem{alankar2020cloud}
+B.~Alankar, G.~Sharma, H.~Kaur, R.~Valverde, and V.~Chang, ``Experimental
+setup for investigating the efficient load balancing algorithms on virtual
+cloud,'' \textit{Sensors}, vol.~20, no.~24, Art.~no.~7342, Dec. 2020,
+doi: 10.3390/s20247342.
+
+\bibitem{nguyen2022kubernetes}
+Q.-M. Nguyen, L.-A. Phan, and T.~Kim, ``Load-balancing of Kubernetes-based
+edge computing infrastructure using resource adaptive proxy,''
+\textit{Sensors}, vol.~22, no.~8, Art.~no.~2869, Apr. 2022,
+doi: 10.3390/s22082869.
+
+\bibitem{cui2024laconic}
+T.~Cui, C.~Zhao, W.~Zhang, K.~Zhang, and A.~Krishnamurthy, ``Laconic:
+Streamlined load balancers for SmartNICs,'' 2024, \textit{arXiv:2403.11411}.
+
+\bibitem{wang2026xlb}
+Y.~Wang, C.~Shou, J.~Qian, and G.~Liu, ``XLB: A high performance layer-7 load
+balancer for microservices using eBPF-based in-kernel interposition,'' 2026,
+\textit{arXiv:2602.09473}.
+
+\bibitem{mitzenmacher2001power}
+M.~Mitzenmacher, ``The power of two choices in randomized load balancing,''
+\textit{IEEE Trans. Parallel Distrib. Syst.}, vol.~12, no.~10,
+pp.~1094--1104, Oct. 2001.
+
+\bibitem{vargaftik2020lsq}
+S.~Vargaftik, I.~Keslassy, and A.~Orda, ``LSQ: Load balancing in large-scale
+heterogeneous systems with multiple dispatchers,'' \textit{IEEE/ACM Trans.
+Netw.}, vol.~28, no.~3, pp.~1186--1198, Jun. 2020.
+
+\bibitem{wydrowski2024prequal}
+B.~Wydrowski, R.~Kleinberg, S.~M. Rumble, and A.~Archer, ``Load is not what
+you should balance: Introducing Prequal,'' in \textit{Proc. 21st USENIX Symp.
+Networked Systems Design and Implementation (NSDI)}, Santa Clara, CA, USA,
+Apr. 2024.
+
+\bibitem{rfc9110}
+R.~Fielding, M.~Nottingham, and J.~Reschke, ``HTTP semantics,'' IETF,
+RFC~9110, Jun. 2022.
+
+\bibitem{rfc9112}
+R.~Fielding, M.~Nottingham, and J.~Reschke, ``HTTP/1.1,'' IETF, RFC~9112,
+Jun. 2022.
+
+\bibitem{stevens2003unix}
+W.~R. Stevens, B.~Fenner, and A.~M. Rudoff, \textit{UNIX Network Programming,
+Vol.~1: The Sockets Networking API}, 3rd~ed. Boston, MA, USA: Addison-Wesley,
+2003.
+
+\bibitem{gamma1994design}
+E.~Gamma, R.~Helm, R.~Johnson, and J.~Vlissides, \textit{Design Patterns:
+Elements of Reusable Object-Oriented Software}. Reading, MA, USA:
+Addison-Wesley, 1994.
+
+\bibitem{stroustrup2013cpp}
+B.~Stroustrup, \textit{The C++ Programming Language}, 4th~ed. Upper Saddle
+River, NJ, USA: Addison-Wesley, 2013.
+
+\bibitem{googletest}
+Google, ``GoogleTest user's guide.'' [Online]. Available:
+\url{https://google.github.io/googletest/}
+
+\end{thebibliography}
+
+\end{document}

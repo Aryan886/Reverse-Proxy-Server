@@ -27,7 +27,16 @@ class ProxyIntegrationTest(unittest.TestCase):
         cls.start_backend(9001, "api-1")
         cls.second_backend = cls.start_backend(9002, "api-2")
         cls.static_backend = cls.start_backend(9003, "static-1")
-        cls.proxy = cls.start_process([str(options.proxy.resolve())], 8080, "proxy")
+        directory = pathlib.Path(cls.directory.name)
+        cls.access_log = directory / "access.log"
+        config = directory / "proxy.conf"
+        config.write_text(
+            "listen 8080\n"
+            f"access_log {cls.access_log}\n"
+            "route /api round_robin 127.0.0.1:9001 127.0.0.1:9002\n"
+            "route /static round_robin 127.0.0.1:9003\n"
+        )
+        cls.proxy = cls.start_process([str(options.proxy.resolve()), str(config)], 8080, "proxy")
 
     @staticmethod
     def stop_process(process):
@@ -89,6 +98,13 @@ class ProxyIntegrationTest(unittest.TestCase):
         self.assertEqual(self.request("/apix")[0], 404)
         self.assertEqual(self.request("/unknown")[0], 404)
         self.assertEqual(self.request("/api/missing"), (404, "Backend path not found\n"))
+
+    def test_access_log_records_each_request(self):
+        self.request("/static/id")
+        self.request("/unknown")
+        last_lines = self.access_log.read_text().splitlines()[-2:]
+        self.assertTrue(last_lines[0].endswith("GET /static/id 200 127.0.0.1:9003"), last_lines)
+        self.assertTrue(last_lines[1].endswith("GET /unknown 404 -"), last_lines)
 
     def test_only_get_is_supported(self):
         self.assertEqual(self.request("/api/id", "POST")[0], 405)
